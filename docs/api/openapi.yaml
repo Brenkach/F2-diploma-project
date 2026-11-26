@@ -1,0 +1,1301 @@
+openapi: 3.0.3
+info:
+  title: Susid Web Application API
+  version: 1.0.0
+  description: |
+    Контракт REST-інтерфейсу між контейнерами Web Browser (SPA) / Telegram Bot та Web Application
+    (Flask) платформи «Сусід» (C4 Level 2, див. docs/2_design.md).
+    Автентифікація: JWT (RS256), TTL access-токена 15 хв, refresh-токена 7 діб (SRS-NFR-SEC-02).
+    Усі ідентифікатори сутностей мають формат UUID; усі позначки часу мають формат RFC 3339 (UTC).
+    Статуси замовлення передаються кодами enum order_status, що збігаються з типом PostgreSQL.
+  license:
+    name: MIT
+servers:
+  - url: https://susid.example.org/api/v1
+    description: Production (Reverse Proxy, TLS 1.2+)
+  - url: http://localhost:8080/api/v1
+    description: Local (docker compose up)
+tags:
+  - name: auth
+    description: Автентифікація та токени
+  - name: catalog
+    description: Каталог майстрів і паспорт рейтингу
+  - name: orders
+    description: Життєвий цикл замовлення
+  - name: reviews
+    description: Відгуки та скарги
+  - name: moderation
+    description: Черга модератора
+  - name: system
+    description: Службові кінцеві точки
+security:
+  - bearerAuth: []
+paths:
+  /auth/login:
+    post:
+      tags: [auth]
+      operationId: loginWithPassword
+      summary: Автентифікація за електронною поштою та паролем
+      description: Реалізує SRS-FUN-01 та SRS-FUN-03. Ліміт 10 запитів/хв на IP (SRS-NFR-SEC-05).
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LoginRequest'
+      responses:
+        '200':
+          description: Пара токенів видана
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TokenPair'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /auth/refresh:
+    post:
+      tags: [auth]
+      operationId: refreshTokens
+      summary: Оновлення пари токенів
+      description: |
+        Ротація refresh-токена. Повторне використання вже використаного refresh-токена скасовує
+        всі токени сесії (SRS-NFR-SEC-02) і повертає 401 з кодом REFRESH_TOKEN_REUSED.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RefreshRequest'
+      responses:
+        '200':
+          description: Нова пара токенів
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TokenPair'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /masters:
+    get:
+      tags: [catalog]
+      operationId: listMasters
+      summary: Перелік майстрів із фільтрами та сортуванням
+      description: |
+        Реалізує SRS-FUN-08, SRS-FUN-09, SRS-FUN-10. Параметр q виконує неточний пошук (pg_trgm).
+        Сортування за замовчуванням: rating_desc. Публічна кінцева точка (100 запитів/хв на IP).
+      security: []
+      parameters:
+        - $ref: '#/components/parameters/CategoryId'
+        - $ref: '#/components/parameters/DistrictId'
+        - name: q
+          in: query
+          description: Текстовий запит за назвою послуги та описом
+          required: false
+          schema:
+            type: string
+            minLength: 2
+            maxLength: 100
+        - name: sort
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [rating_desc, rating_asc, price_asc]
+            default: rating_desc
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Offset'
+      responses:
+        '200':
+          description: Сторінка результатів каталогу
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MasterPage'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /masters/{masterId}/rating-passport:
+    get:
+      tags: [catalog]
+      operationId: getRatingPassport
+      summary: Паспорт рейтингу майстра
+      description: Реалізує SRS-FUN-25. Значення береться з таблиці rating_snapshots.
+      security: []
+      parameters:
+        - $ref: '#/components/parameters/MasterId'
+      responses:
+        '200':
+          description: Розкладка складових рейтингу
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RatingPassport'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /orders:
+    post:
+      tags: [orders]
+      operationId: createOrder
+      summary: Створення запиту на послугу
+      description: |
+        Реалізує SRS-FUN-11. Доступно ролі customer. Початковий статус: created.
+        Фотографії завантажуються окремим викликом (до 5 файлів, до 10 МБ кожен).
+        Заголовок Idempotency-Key запобігає дублюванню замовлення при повторі запиту.
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/OrderCreate'
+      responses:
+        '201':
+          description: Замовлення створено
+          headers:
+            Location:
+              description: URL створеного ресурсу
+              schema:
+                type: string
+                format: uri-reference
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Order'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+    get:
+      tags: [orders]
+      operationId: listMyOrders
+      summary: Перелік замовлень поточного користувача
+      description: Реалізує SRS-FUN-16. Повертає замовлення, де користувач є замовником або майстром.
+      parameters:
+        - name: status
+          in: query
+          required: false
+          schema:
+            $ref: '#/components/schemas/OrderStatus'
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Offset'
+      responses:
+        '200':
+          description: Сторінка замовлень
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OrderPage'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /orders/{orderId}:
+    get:
+      tags: [orders]
+      operationId: getOrder
+      summary: Замовлення з історією статусів
+      description: Реалізує SRS-FUN-16. Доступно учасникам замовлення та модератору.
+      parameters:
+        - $ref: '#/components/parameters/OrderId'
+      responses:
+        '200':
+          description: Замовлення
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OrderDetails'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /orders/{orderId}/status:
+    patch:
+      tags: [orders]
+      operationId: changeOrderStatus
+      summary: Зміна статусу замовлення
+      description: |
+        Реалізує SRS-FUN-12…15 за Додатком A SRS. Допустимі переходи та ролі ініціаторів:
+        created→accepted (master), created→rejected (master), created→cancelled (customer),
+        accepted→in_progress (master), in_progress→completed (master), completed→confirmed (customer),
+        completed→disputed (customer), disputed→confirmed (moderator), disputed→cancelled (moderator).
+        Недопустимий перехід повертає 409 з кодом ORDER_INVALID_TRANSITION; перехід від недозволеної
+        ролі повертає 403 з кодом ORDER_ROLE_NOT_ALLOWED; застаріла версія повертає 409 з кодом
+        ORDER_VERSION_CONFLICT.
+      parameters:
+        - $ref: '#/components/parameters/OrderId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/OrderStatusChange'
+      responses:
+        '200':
+          description: Статус змінено
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Order'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /orders/{orderId}/attachments:
+    post:
+      tags: [orders]
+      operationId: uploadOrderAttachment
+      summary: Завантаження фотографії до замовлення
+      description: |
+        Реалізує SRS-FUN-11 та SRS-FUN-37. Лише замовник цього замовлення, поки статус дорівнює created.
+        До 5 файлів на замовлення; розмір до 10 МБ; типи image/jpeg, image/png, image/webp.
+        Метадані EXIF видаляються до збереження; аналіз фотографії виконується асинхронно (Vision Worker).
+      parameters:
+        - $ref: '#/components/parameters/OrderId'
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file]
+              properties:
+                file:
+                  type: string
+                  format: binary
+                  description: Файл зображення, не більше 10485760 байт
+      responses:
+        '201':
+          description: Файл прийнято
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Attachment'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /orders/{orderId}/review:
+    post:
+      tags: [reviews]
+      operationId: createReview
+      summary: Створення відгуку до підтвердженого замовлення
+      description: |
+        Реалізує SRS-FUN-17…19. Лише замовник цього замовлення; замовлення має мати статус confirmed
+        (409, код ORDER_NOT_CONFIRMED); один відгук на замовлення (409, код REVIEW_ALREADY_EXISTS).
+        Після запису відгуку подія review.created надходить у outbox (SRS-FUN-33).
+      parameters:
+        - $ref: '#/components/parameters/OrderId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ReviewCreate'
+      responses:
+        '201':
+          description: Відгук створено
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Review'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /reviews/{reviewId}/complaints:
+    post:
+      tags: [reviews]
+      operationId: createComplaint
+      summary: Скарга на відгук
+      description: Реалізує SRS-FUN-20. Одна скарга від одного користувача на один відгук.
+      parameters:
+        - $ref: '#/components/parameters/ReviewId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ComplaintCreate'
+      responses:
+        '201':
+          description: Скаргу прийнято до черги модератора
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Complaint'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /moderation/queue:
+    get:
+      tags: [moderation]
+      operationId: listModerationQueue
+      summary: Черга модератора
+      description: Реалізує SRS-FUN-31. Доступно ролі moderator.
+      parameters:
+        - name: status
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [open, resolved]
+            default: open
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Offset'
+      responses:
+        '200':
+          description: Сторінка елементів черги
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ModerationQueuePage'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /moderation/queue/{itemId}/resolution:
+    put:
+      tags: [moderation]
+      operationId: resolveModerationItem
+      summary: Рішення модератора щодо елемента черги
+      description: |
+        Реалізує SRS-FUN-32. Дія записується в moderator_audit_log (SRS-NFR-SEC-10);
+        дії hide_review та block_author ініціюють перерахунок рейтингу (SRS-FUN-26).
+        Операція ідемпотентна: повторний виклик із тим самим рішенням повертає 200.
+      parameters:
+        - $ref: '#/components/parameters/ItemId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ModerationResolution'
+      responses:
+        '200':
+          description: Рішення зафіксовано
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ModerationQueueItem'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /moderation/stats:
+    get:
+      tags: [moderation]
+      operationId: getModerationStats
+      summary: Панель статистики модератора
+      description: Реалізує SRS-FUN-41. Агрегати обчислюються запитами до PostgreSQL; окремої таблиці немає.
+      responses:
+        '200':
+          description: Агрегована статистика
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ModerationStats'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /health/ready:
+    get:
+      tags: [system]
+      operationId: getReadiness
+      summary: Перевірка готовності (PostgreSQL, Redis)
+      description: Використовується Docker Compose healthcheck (SRS-NFR-REL-02).
+      security: []
+      responses:
+        '200':
+          description: Усі залежності доступні
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Readiness'
+        '503':
+          description: Хоча б одна обов'язкова залежність недоступна
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Readiness'
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: |
+        JWT, підписаний RS256. Claims: sub (UUID користувача), role (customer | master | moderator),
+        sid (UUID сесії), iat, exp (TTL 15 хв). Заголовок: Authorization: Bearer <token>.
+  parameters:
+    MasterId:
+      name: masterId
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    OrderId:
+      name: orderId
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    ReviewId:
+      name: reviewId
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    ItemId:
+      name: itemId
+      in: path
+      required: true
+      schema:
+        type: integer
+        format: int64
+        minimum: 1
+    CategoryId:
+      name: category_id
+      in: query
+      required: false
+      schema:
+        type: integer
+        format: int32
+        minimum: 1
+        maximum: 32767
+    DistrictId:
+      name: district_id
+      in: query
+      required: false
+      schema:
+        type: integer
+        format: int32
+        minimum: 1
+        maximum: 32767
+    Limit:
+      name: limit
+      in: query
+      required: false
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 100
+        default: 20
+    Offset:
+      name: offset
+      in: query
+      required: false
+      schema:
+        type: integer
+        minimum: 0
+        default: 0
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      description: Унікальний UUID операції; повторний запит із тим самим ключем повертає збережену відповідь.
+      schema:
+        type: string
+        format: uuid
+  headers:
+    RetryAfter:
+      description: Кількість секунд до наступної дозволеної спроби
+      schema:
+        type: integer
+        minimum: 1
+  responses:
+    BadRequest:
+      description: Синтаксично некоректний запит (невалідний JSON, формат UUID, тип параметра)
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            code: BAD_REQUEST
+            message: Тіло запиту не є коректним JSON
+            request_id: 7d0c5f2e-3c1b-4f5a-9d34-0a6a2a6a1b10
+    Unauthorized:
+      description: Токен відсутній, недійсний або прострочений; облікові дані хибні
+      headers:
+        WWW-Authenticate:
+          schema:
+            type: string
+          description: Bearer realm="susid", error="invalid_token"
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            code: TOKEN_EXPIRED
+            message: Термін дії access-токена минув
+            request_id: 7d0c5f2e-3c1b-4f5a-9d34-0a6a2a6a1b11
+    Forbidden:
+      description: Роль або власність недостатні для операції
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            code: ORDER_ROLE_NOT_ALLOWED
+            message: Перехід completed→confirmed дозволено лише замовнику
+            request_id: 7d0c5f2e-3c1b-4f5a-9d34-0a6a2a6a1b12
+    NotFound:
+      description: Ресурс не існує або недоступний користувачу
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            code: NOT_FOUND
+            message: Замовлення не знайдено
+            request_id: 7d0c5f2e-3c1b-4f5a-9d34-0a6a2a6a1b13
+    Conflict:
+      description: Конфлікт зі станом ресурсу
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            code: ORDER_INVALID_TRANSITION
+            message: Перехід created→completed не передбачено автоматом станів
+            request_id: 7d0c5f2e-3c1b-4f5a-9d34-0a6a2a6a1b14
+    ValidationFailed:
+      description: Синтаксис коректний, але значення полів порушують схему (мінімум, максимум, шаблон)
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ValidationError'
+          example:
+            code: VALIDATION_FAILED
+            message: Помилка валідації
+            request_id: 7d0c5f2e-3c1b-4f5a-9d34-0a6a2a6a1b15
+            details:
+              - field: score
+                issue: Значення має бути в діапазоні від 1 до 5
+    PayloadTooLarge:
+      description: Розмір файлу перевищує 10485760 байт
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            code: FILE_TOO_LARGE
+            message: Розмір файлу перевищує 10 МБ
+            request_id: 7d0c5f2e-3c1b-4f5a-9d34-0a6a2a6a1b19
+    UnsupportedMediaType:
+      description: Тип файлу не належить до image/jpeg, image/png, image/webp
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            code: UNSUPPORTED_MEDIA_TYPE
+            message: Дозволені типи image/jpeg, image/png, image/webp
+            request_id: 7d0c5f2e-3c1b-4f5a-9d34-0a6a2a6a1b1a
+    TooManyRequests:
+      description: Перевищено ліміт запитів (SRS-NFR-SEC-05)
+      headers:
+        Retry-After:
+          $ref: '#/components/headers/RetryAfter'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            code: RATE_LIMITED
+            message: Перевищено ліміт запитів
+            request_id: 7d0c5f2e-3c1b-4f5a-9d34-0a6a2a6a1b16
+    InternalError:
+      description: Внутрішня помилка сервера; деталі лише в журналі за request_id
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            code: INTERNAL_ERROR
+            message: Внутрішня помилка сервера
+            request_id: 7d0c5f2e-3c1b-4f5a-9d34-0a6a2a6a1b17
+    ServiceUnavailable:
+      description: PostgreSQL недоступна або перевантажена
+      headers:
+        Retry-After:
+          $ref: '#/components/headers/RetryAfter'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            code: SERVICE_UNAVAILABLE
+            message: Сервіс тимчасово недоступний
+            request_id: 7d0c5f2e-3c1b-4f5a-9d34-0a6a2a6a1b18
+  schemas:
+    Error:
+      type: object
+      required: [code, message, request_id]
+      properties:
+        code:
+          type: string
+          maxLength: 64
+          pattern: '^[A-Z][A-Z0-9_]*$'
+          description: Машинозчитуваний код помилки
+        message:
+          type: string
+          maxLength: 500
+        request_id:
+          type: string
+          format: uuid
+          description: Збігається з request_id у журналі (SRS-NFR-OBS-02)
+    ValidationError:
+      allOf:
+        - $ref: '#/components/schemas/Error'
+        - type: object
+          required: [details]
+          properties:
+            details:
+              type: array
+              minItems: 1
+              items:
+                type: object
+                required: [field, issue]
+                properties:
+                  field:
+                    type: string
+                    maxLength: 100
+                  issue:
+                    type: string
+                    maxLength: 300
+    LoginRequest:
+      type: object
+      required: [email, password]
+      additionalProperties: false
+      properties:
+        email:
+          type: string
+          format: email
+          maxLength: 254
+        password:
+          type: string
+          format: password
+          minLength: 8
+          maxLength: 128
+    RefreshRequest:
+      type: object
+      required: [refresh_token]
+      additionalProperties: false
+      properties:
+        refresh_token:
+          type: string
+          minLength: 20
+          maxLength: 4096
+    TokenPair:
+      type: object
+      required: [access_token, refresh_token, token_type, expires_in]
+      properties:
+        access_token:
+          type: string
+          description: JWT RS256
+        refresh_token:
+          type: string
+        token_type:
+          type: string
+          enum: [Bearer]
+        expires_in:
+          type: integer
+          description: TTL access-токена в секундах
+          example: 900
+    UserRole:
+      type: string
+      enum: [customer, master, moderator]
+    OrderStatus:
+      type: string
+      description: |
+        Збігається з типом order_status у PostgreSQL. Відповідність термінам SRS:
+        created=створено, accepted=прийнято, rejected=відхилено, cancelled=скасовано,
+        in_progress=виконується, completed=виконано, confirmed=підтверджено, disputed=оскаржено.
+      enum: [created, accepted, rejected, cancelled, in_progress, completed, confirmed, disputed]
+    VerificationStatus:
+      type: string
+      enum: [unverified, pending, verified, rejected]
+    MasterSummary:
+      type: object
+      required: [master_id, display_name, category_ids, district_ids, rating, review_count, verification_status]
+      properties:
+        master_id:
+          type: string
+          format: uuid
+        display_name:
+          type: string
+          maxLength: 100
+        category_ids:
+          type: array
+          items:
+            type: integer
+            format: int32
+        district_ids:
+          type: array
+          items:
+            type: integer
+            format: int32
+        price_from:
+          type: number
+          format: double
+          minimum: 0
+          maximum: 99999999.99
+          multipleOf: 0.01
+          nullable: true
+          description: UAH; відповідає NUMERIC(10,2) у master_services.price_from
+        rating:
+          type: number
+          format: double
+          minimum: 0
+          maximum: 5
+          description: Поле rating_snapshots.rating (NUMERIC(4,3))
+        review_count:
+          type: integer
+          format: int32
+          minimum: 0
+        verification_status:
+          $ref: '#/components/schemas/VerificationStatus'
+    MasterPage:
+      type: object
+      required: [items, total, limit, offset]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/MasterSummary'
+        total:
+          type: integer
+          format: int64
+          minimum: 0
+        limit:
+          type: integer
+        offset:
+          type: integer
+    RatingPassport:
+      type: object
+      required: [master_id, rating, mean_score, smoothed_rating, district_weight_share, decay_factor_mean, verification_bonus, penalty, review_count, computed_at]
+      properties:
+        master_id:
+          type: string
+          format: uuid
+        rating:
+          type: number
+          format: double
+          minimum: 0
+          maximum: 5
+          description: R = smoothed_rating + verification_bonus - penalty, обмежене діапазоном [0; 5]
+        mean_score:
+          type: number
+          format: double
+          minimum: 0
+          maximum: 5
+        smoothed_rating:
+          type: number
+          format: double
+          minimum: 0
+          maximum: 5
+        district_weight_share:
+          type: number
+          format: double
+          minimum: 0
+          maximum: 1
+          description: Частка сумарної ваги, що припадає на відгуки авторів зі спільного району
+        decay_factor_mean:
+          type: number
+          format: double
+          minimum: 0
+          maximum: 1
+          description: Середнє значення множника 2^(-Δt/τ)
+        verification_bonus:
+          type: number
+          format: double
+          minimum: 0
+        penalty:
+          type: number
+          format: double
+          minimum: 0
+        review_count:
+          type: integer
+          format: int32
+          minimum: 0
+        computed_at:
+          type: string
+          format: date-time
+    OrderCreate:
+      type: object
+      required: [master_id, category_id, district_id, description]
+      additionalProperties: false
+      properties:
+        master_id:
+          type: string
+          format: uuid
+        category_id:
+          type: integer
+          format: int32
+          minimum: 1
+          maximum: 32767
+        district_id:
+          type: integer
+          format: int32
+          minimum: 1
+          maximum: 32767
+        description:
+          type: string
+          minLength: 10
+          maxLength: 2000
+    Order:
+      type: object
+      required: [order_id, customer_id, master_id, category_id, district_id, description, status, version, created_at, updated_at]
+      properties:
+        order_id:
+          type: string
+          format: uuid
+        customer_id:
+          type: string
+          format: uuid
+        master_id:
+          type: string
+          format: uuid
+        category_id:
+          type: integer
+          format: int32
+        district_id:
+          type: integer
+          format: int32
+        description:
+          type: string
+          maxLength: 2000
+        status:
+          $ref: '#/components/schemas/OrderStatus'
+        version:
+          type: integer
+          format: int32
+          minimum: 1
+          description: Лічильник оптимістичного блокування (orders.version)
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+    OrderStatusHistoryItem:
+      type: object
+      required: [from_status, to_status, actor_id, actor_role, changed_at]
+      properties:
+        from_status:
+          allOf:
+            - $ref: '#/components/schemas/OrderStatus'
+          nullable: true
+        to_status:
+          $ref: '#/components/schemas/OrderStatus'
+        actor_id:
+          type: string
+          format: uuid
+        actor_role:
+          $ref: '#/components/schemas/UserRole'
+        changed_at:
+          type: string
+          format: date-time
+    OrderDetails:
+      allOf:
+        - $ref: '#/components/schemas/Order'
+        - type: object
+          required: [history]
+          properties:
+            history:
+              type: array
+              items:
+                $ref: '#/components/schemas/OrderStatusHistoryItem'
+    OrderPage:
+      type: object
+      required: [items, total, limit, offset]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Order'
+        total:
+          type: integer
+          format: int64
+          minimum: 0
+        limit:
+          type: integer
+        offset:
+          type: integer
+    OrderStatusChange:
+      type: object
+      required: [target_status, expected_version]
+      additionalProperties: false
+      properties:
+        target_status:
+          $ref: '#/components/schemas/OrderStatus'
+        expected_version:
+          type: integer
+          format: int32
+          minimum: 1
+        comment:
+          type: string
+          maxLength: 500
+    ReviewCreate:
+      type: object
+      required: [score]
+      additionalProperties: false
+      properties:
+        score:
+          type: integer
+          format: int32
+          minimum: 1
+          maximum: 5
+        body:
+          type: string
+          maxLength: 2000
+    ReviewStatus:
+      type: string
+      enum: [published, hidden]
+    Review:
+      type: object
+      required: [review_id, order_id, author_id, master_id, score, status, created_at]
+      properties:
+        review_id:
+          type: string
+          format: uuid
+        order_id:
+          type: string
+          format: uuid
+        author_id:
+          type: string
+          format: uuid
+        master_id:
+          type: string
+          format: uuid
+        score:
+          type: integer
+          format: int32
+          minimum: 1
+          maximum: 5
+        body:
+          type: string
+          maxLength: 2000
+          nullable: true
+        status:
+          $ref: '#/components/schemas/ReviewStatus'
+        created_at:
+          type: string
+          format: date-time
+    ComplaintCreate:
+      type: object
+      required: [reason]
+      additionalProperties: false
+      properties:
+        reason:
+          type: string
+          enum: [spam, fake, abuse, other]
+        comment:
+          type: string
+          maxLength: 500
+    Complaint:
+      type: object
+      required: [complaint_id, review_id, reason, created_at]
+      properties:
+        complaint_id:
+          type: integer
+          format: int64
+        review_id:
+          type: string
+          format: uuid
+        reason:
+          type: string
+          enum: [spam, fake, abuse, other]
+        created_at:
+          type: string
+          format: date-time
+    ModerationQueueItem:
+      type: object
+      required: [item_id, kind, status, created_at]
+      properties:
+        item_id:
+          type: integer
+          format: int64
+        kind:
+          type: string
+          enum: [suspicious_review, complaint]
+        status:
+          type: string
+          enum: [open, resolved]
+        review_id:
+          type: string
+          format: uuid
+          nullable: true
+        complaint_id:
+          type: integer
+          format: int64
+          nullable: true
+        suspicion_score:
+          type: number
+          format: double
+          minimum: 0
+          maximum: 1
+          nullable: true
+        resolution:
+          allOf:
+            - $ref: '#/components/schemas/ModerationAction'
+          nullable: true
+        created_at:
+          type: string
+          format: date-time
+        resolved_at:
+          type: string
+          format: date-time
+          nullable: true
+    ModerationQueuePage:
+      type: object
+      required: [items, total, limit, offset]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/ModerationQueueItem'
+        total:
+          type: integer
+          format: int64
+          minimum: 0
+        limit:
+          type: integer
+        offset:
+          type: integer
+    ModerationAction:
+      type: string
+      enum: [keep, hide_review, block_author]
+    ModerationResolution:
+      type: object
+      required: [action]
+      additionalProperties: false
+      properties:
+        action:
+          $ref: '#/components/schemas/ModerationAction'
+        comment:
+          type: string
+          maxLength: 500
+    Attachment:
+      type: object
+      required: [attachment_id, order_id, mime_type, size_bytes, created_at]
+      properties:
+        attachment_id:
+          type: string
+          format: uuid
+        order_id:
+          type: string
+          format: uuid
+        mime_type:
+          type: string
+          enum: [image/jpeg, image/png, image/webp]
+        size_bytes:
+          type: integer
+          format: int32
+          minimum: 1
+          maximum: 10485760
+        created_at:
+          type: string
+          format: date-time
+    ModerationStats:
+      type: object
+      required: [users_total, orders_by_status, reviews_total, queue_open, generated_at]
+      properties:
+        users_total:
+          type: integer
+          format: int64
+          minimum: 0
+        orders_by_status:
+          type: object
+          description: Ключі відповідають значенням OrderStatus
+          additionalProperties:
+            type: integer
+            format: int64
+            minimum: 0
+        reviews_total:
+          type: integer
+          format: int64
+          minimum: 0
+        queue_open:
+          type: integer
+          format: int64
+          minimum: 0
+        generated_at:
+          type: string
+          format: date-time
+    Readiness:
+      type: object
+      required: [status, checks]
+      properties:
+        status:
+          type: string
+          enum: [ok, degraded, unavailable]
+        checks:
+          type: object
+          required: [postgres, redis]
+          properties:
+            postgres:
+              type: string
+              enum: [up, down]
+            redis:
+              type: string
+              enum: [up, down]
